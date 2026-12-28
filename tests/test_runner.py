@@ -395,3 +395,88 @@ def test_the_portal_login_happens_after_everything_the_config_alone_can_break(mo
     CycleRunner([str(config_file)], 900)._collaborators()
 
     assert order == ["notifiers", "login"]
+
+
+# --- active hours ----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def night_runner(monkeypatch, tmp_path):
+    """A real runner over a real config file whose window is 05:00-00:00, with a settable clock."""
+
+    def build(clock, active_hours="05:00-00:00", delay=900):
+        config_file = tmp_path / "c.yaml"
+        config_file.write_text(
+            "luxmed: {login: jan, password: pw}\n"
+            "luxmedsniper:\n"
+            "  doctor_locators: []\n"
+            "  lookup_time_days: 14\n"
+            "  notification_provider: []\n"
+            + (f"  active_hours: '{active_hours}'\n" if active_hours else "")
+            + f"misc: {{notifydb: {tmp_path / 'n.db'}}}\n",
+            encoding="utf-8",
+        )
+        runner = CycleRunner([str(config_file)], delay)
+        runner.logins, runner.beats = [], []
+        monkeypatch.setattr("luxmedsniper.runner.local_time", lambda: datetime.time.fromisoformat(clock))
+        monkeypatch.setattr("luxmedsniper.runner.LuxMedPortal.login", lambda self: runner.logins.append(1))
+        monkeypatch.setattr("luxmedsniper.runner.run_checks", lambda *a: OK)
+        monkeypatch.setattr("luxmedsniper.runner.write_heartbeat", runner.beats.append)
+        return runner
+
+    return build
+
+
+def test_outside_active_hours_the_portal_is_not_touched(night_runner, log):
+    runner = night_runner("03:00")
+    runner.run_cycle()
+
+    assert runner.logins == [], "a quiet hour must not cost even the login request"
+    assert levels(log.getvalue()) == []
+    assert "Outside active hours (05:00-00:00)" in log.getvalue()
+
+
+def test_inside_active_hours_the_cycle_runs(night_runner):
+    runner = night_runner("05:00")
+    runner.run_cycle()
+
+    assert runner.logins == [1]
+
+
+def test_without_active_hours_the_night_is_polled_as_before(night_runner):
+    runner = night_runner("03:00", active_hours=None)
+    runner.run_cycle()
+
+    assert runner.logins == [1]
+
+
+def test_quiet_hours_keep_the_heartbeat_alive(night_runner):
+    runner = night_runner("03:00")
+    runner.run_cycle()
+
+    assert runner.beats == [900], "idling on purpose must not mark the container unhealthy"
+
+
+def test_quiet_hours_do_not_reset_or_advance_the_failure_count(night_runner):
+    runner = night_runner("03:00")
+    runner.failed_cycles = 2
+    runner.run_cycle()
+
+    assert runner.failed_cycles == 2
+    assert runner.beats == [900]
+
+
+def test_quiet_hours_do_not_vouch_for_an_announced_outage(night_runner):
+    runner = night_runner("03:00")
+    runner.failed_cycles = FAILED_CYCLES_BEFORE_CRITICAL
+    runner.run_cycle()
+
+    assert runner.beats == [], "the night must not turn a broken container healthy"
+
+
+def test_a_malformed_window_fails_the_cycle_without_logging_in(night_runner, log):
+    runner = night_runner("12:00", active_hours="5-24")
+    runner.run_cycle()
+
+    assert runner.logins == []
+    assert runner.failed_cycles == 1

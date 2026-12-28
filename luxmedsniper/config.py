@@ -4,6 +4,8 @@ None of this has anything to do with the portal, which is why it no longer hangs
 class as a pair of static methods.
 """
 
+import datetime
+import re
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,9 @@ from pydantic import ValidationError
 from .models import DoctorLocator, LocatorSet, LuxmedSniperError
 
 SECRET_KEYS = frozenset({"password", "api_token", "user_key", "access_token", "token"})
+ACTIVE_HOURS = re.compile(r"(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})")
+
+ActiveHours = tuple[datetime.time, datetime.time]
 
 
 def redacted(config: dict[str, Any]) -> dict[str, Any]:
@@ -79,3 +84,41 @@ def build_locators(config: dict[str, Any]) -> LocatorSet:
             logger.error("Skipping unparseable locator {!r}", raw_id)
 
     return LocatorSet(locators=locators, errors=errors)
+
+
+def parse_active_hours(config: dict[str, Any]) -> ActiveHours | None:
+    """The `luxmedsniper.active_hours` window, or None when polling is not restricted.
+
+    One "HH:MM-HH:MM" string rather than a pair of keys: YAML 1.1 reads a bare `22:00` as the
+    sexagesimal integer 1320, so separate keys would need quoting that is easy to forget.
+
+    A value that does not parse raises instead of falling back to "always": the fallback would
+    quietly poll all night, which is the one thing the option exists to prevent.
+    """
+    raw = config["luxmedsniper"].get("active_hours")
+    if raw is None:
+        return None
+
+    match = ACTIVE_HOURS.fullmatch(raw.strip()) if isinstance(raw, str) else None
+    if match is None:
+        raise LuxmedSniperError(f"luxmedsniper.active_hours must look like '05:00-00:00', got {raw!r}")
+
+    start_hour, start_minute, end_hour, end_minute = map(int, match.groups())
+    if (end_hour, end_minute) == (24, 0):
+        end_hour = 0  # "until midnight" the way people write it
+    try:
+        return datetime.time(start_hour, start_minute), datetime.time(end_hour, end_minute)
+    except ValueError:
+        raise LuxmedSniperError(f"luxmedsniper.active_hours is not a valid time range: {raw!r}") from None
+
+
+def within_active_hours(window: ActiveHours | None, now: datetime.time) -> bool:
+    """Start inclusive, end exclusive. An end at or before the start runs past midnight, so
+    05:00-00:00 is 05:00 to midnight, 22:00-06:00 is overnight, and equal ends are the whole day.
+    """
+    if window is None:
+        return True
+    start, end = window
+    if start < end:
+        return start <= now < end
+    return now >= start or now < end

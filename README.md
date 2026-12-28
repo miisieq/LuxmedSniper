@@ -73,6 +73,19 @@ python3 luxmed_sniper.py -d 3600
 Do not shorten it to speed up testing - every start logs in and searches for real, see the
 warning at the bottom of this file.
 
+**Active hours.** By default the script polls around the clock. To leave the portal alone while
+you sleep, set a window in the config:
+```yaml
+luxmedsniper:
+  active_hours: "05:00-00:00"   # from 05:00 until midnight
+```
+The start is inclusive, the end exclusive, and an end at or before the start runs past midnight
+(`"22:00-06:00"` is overnight). Hours are in the system time zone - under Docker that is `TZ` in
+`docker-compose.yml`. Outside the window a cycle logs one line and sends nothing to LUX MED, not
+even the login; the container stays healthy. The schedule itself keeps ticking, so the first
+search after the window opens comes up to one interval late. Like the rest of the config, the
+key is re-read every cycle.
+
 **Debug logs.** They include the query parameters of every search; the password and tokens are
 masked:
 ```

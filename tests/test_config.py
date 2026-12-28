@@ -1,8 +1,16 @@
 """Loading, merging and redacting the YAML configuration."""
 
+import datetime
+
 import pytest
 
-from luxmedsniper.config import build_locators, load_configuration, redacted
+from luxmedsniper.config import (
+    build_locators,
+    load_configuration,
+    parse_active_hours,
+    redacted,
+    within_active_hours,
+)
 from luxmedsniper.models import LuxmedSniperError
 
 
@@ -159,3 +167,49 @@ def test_every_locator_broken_is_reported_as_failures_not_as_an_empty_config():
 
     assert built.locators == []
     assert len(built.errors) == 2, "run_checks counts these, so an all-broken config still alerts"
+
+
+# --- active hours ----------------------------------------------------------------------------
+
+
+def hours(value):
+    return parse_active_hours({"luxmedsniper": {"active_hours": value}})
+
+
+def at(window, clock):
+    return within_active_hours(hours(window), datetime.time.fromisoformat(clock))
+
+
+def test_no_active_hours_means_polling_around_the_clock():
+    assert parse_active_hours({"luxmedsniper": {}}) is None
+    assert hours(None) is None  # the key left empty in the YAML
+    assert within_active_hours(None, datetime.time(3, 0))
+
+
+def test_a_window_ending_at_midnight_covers_the_evening_and_skips_the_night():
+    assert at("05:00-00:00", "05:00")
+    assert at("05:00-00:00", "23:59")
+    assert not at("05:00-00:00", "00:00")
+    assert not at("05:00-00:00", "04:59")
+
+
+def test_24_00_is_accepted_as_midnight():
+    assert hours("05:00-24:00") == hours("05:00-00:00")
+
+
+def test_a_daytime_window_excludes_its_end():
+    assert at("8:00 - 16:30", "16:29")
+    assert not at("08:00-16:30", "16:30")
+    assert not at("08:00-16:30", "07:59")
+
+
+def test_a_window_can_run_overnight():
+    assert at("22:00-06:00", "23:00")
+    assert at("22:00-06:00", "05:59")
+    assert not at("22:00-06:00", "12:00")
+
+
+@pytest.mark.parametrize("value", ["5-24", "05:00", "25:00-03:00", "05:60-06:00", "05:00-24:30", 300, ["05:00-00:00"]])
+def test_a_malformed_window_is_an_error_rather_than_no_restriction(value):
+    with pytest.raises(LuxmedSniperError, match="active_hours"):
+        hours(value)
