@@ -1,5 +1,6 @@
 """One search cycle, and the outage tracking that spans cycles."""
 
+import datetime
 import os
 import time
 from pathlib import Path
@@ -7,7 +8,7 @@ from typing import Any
 
 from loguru import logger
 
-from .config import build_locators, load_configuration
+from .config import build_locators, load_configuration, parse_active_hours, within_active_hours
 from .models import CheckResult, LocatorSet, Luxmed, PortalMaintenance, describe_failure
 from .notifications import Notifier, build_notifiers, dispatch
 from .portal import LuxMedPortal
@@ -16,6 +17,14 @@ from .state import NotificationStore
 # Matches the health check's 3x window, so the CRITICAL line and the unhealthy flag appear
 # together rather than hours apart.
 FAILED_CYCLES_BEFORE_CRITICAL = 3
+
+
+class OutsideActiveHours(Exception):
+    """The config restricts polling to a window of the day, and this cycle fell outside it."""
+
+
+def local_time() -> datetime.time:
+    return datetime.datetime.now().astimezone().time()  # system zone, the same clock the search dates use
 
 
 def write_heartbeat(delay: int) -> None:
@@ -121,6 +130,11 @@ class CycleRunner:
         store = NotificationStore(config["misc"]["notifydb"])
         notifiers = build_notifiers(config)
 
+        # After everything above so a broken config still surfaces at night, before the login so
+        # a quiet hour costs the portal nothing.
+        if not within_active_hours(parse_active_hours(config), local_time()):
+            raise OutsideActiveHours(config["luxmedsniper"]["active_hours"])
+
         portal = LuxMedPortal(luxmed.login, luxmed.password)
         portal.login()
 
@@ -135,6 +149,14 @@ class CycleRunner:
     def run_cycle(self) -> None:
         try:
             result = run_checks(*self._collaborators())
+        except OutsideActiveHours as e:
+            logger.info("Outside active hours ({}), not polling this cycle", e)
+            # Idle on purpose, so the heartbeat keeps going - unless an outage was already
+            # announced: sleeping through the night must not turn the container healthy again.
+            # The failure counter is left alone, the next real cycle picks it up.
+            if self.failed_cycles < FAILED_CYCLES_BEFORE_CRITICAL:
+                write_heartbeat(self.delay)
+            return
         except Exception as e:  # schedule re-raises out of run_pending(), ending the process
             logger.exception("Cycle failed, retrying on the next run")
             # enabled=1: login died before any locator ran, which is an outage, not an idle config.

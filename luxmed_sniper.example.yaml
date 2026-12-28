@@ -29,6 +29,11 @@ luxmedsniper:
     #   referral_type_id: 3
   lookup_time_days: 14    # how many days ahead to search
   facilities_ids: []      # extra facility ids appended to every locator
+  # Poll only during these hours (system time zone; Docker: TZ in docker-compose.yml). Outside
+  # them a cycle does not even log in. Start is inclusive, end exclusive, and an end at or
+  # before the start runs past midnight: "05:00-00:00" is 05:00 until midnight, "22:00-06:00"
+  # is overnight. Leave it out to poll around the clock.
+  # active_hours: "05:00-00:00"
   # console, console_async, pushover, ntfy, slack, pushbullet, telegram, gi, sound
   # Several can run at once; one failing provider does not block the others.
   notification_provider:
